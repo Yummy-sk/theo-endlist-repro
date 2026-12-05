@@ -46,19 +46,19 @@
 <script>
 const STORAGE_KEY = "theo-endlist-repro";
 const VERSION = new URLSearchParams(location.search).get("v") ?? "11.17.0";
-const RESULT_TIMEOUT_MS = 10000; // after ENDLIST and every segment are available
+const RESULT_TIMEOUT_MS = 10000; // stalled this long after ENDLIST and every segment are available
 const SCENARIOS = {
-  // ENDLIST 15s after the last segment. The viewer at the live edge has everything buffered.
-  edge: { live: 3, delay: 15 },
-  // Same timeline, but the last segment (index 14) only becomes downloadable 30s after it is listed,
-  // well after ENDLIST, so it is appended after the player has seen ENDLIST.
-  late: { live: 3, delay: 15, slowSeg: 14, slowSec: 30 },
+  // ENDLIST 6s after the last segment (within 1.5 x target duration). The viewer at the live edge has everything buffered.
+  edge: { live: 3, delay: 6 },
+  // Same timeline, but the last segment (index 14) only becomes downloadable 21s after it is listed
+  // (15s after ENDLIST), so it is appended after the player has seen ENDLIST.
+  late: { live: 3, delay: 6, slowSeg: 14, slowSec: 21 },
 };
 
 const $ = (id) => document.getElementById(id);
 const logEl = $("log");
 const statusEl = $("status");
-let player, params, startedAt, endlistAt, completeAt, endedAt;
+let player, params, startedAt, endlistAt, completeAt, stalledAt, endedAt;
 
 const readLicense = () => {
   try { return localStorage.getItem(STORAGE_KEY) ?? ""; } catch { return ""; }
@@ -106,6 +106,8 @@ async function openRepro(license) {
     player.addEventListener(type, (event) => {
       const detail = type === "error" ? `  ${event.errorObject?.message ?? event.error ?? ""}` : "";
       log(`event ${type}  currentTime=${player.currentTime.toFixed(2)} readyState=${player.readyState}${detail}`);
+      if (type === "waiting") stalledAt = performance.now();
+      if (type === "playing") stalledAt = undefined;
       if (type === "ended" && !endedAt) {
         endedAt = performance.now();
         log("RESULT: `ended` fired", "result");
@@ -119,7 +121,7 @@ async function openRepro(license) {
 function start(name) {
   logEl.textContent = "";
   startedAt = performance.now();
-  endlistAt = completeAt = endedAt = undefined;
+  endlistAt = completeAt = stalledAt = endedAt = undefined;
   params = { start: Date.now(), ...SCENARIOS[name] };
   const query = new URLSearchParams(params);
   log(`scenario ${name}: ${query}`);
@@ -140,8 +142,8 @@ function tick() {
     completeAt = performance.now();
     log("stream: ENDLIST and every segment are available");
   }
-  if (!endedAt && Date.now() - streamCompleteAt > RESULT_TIMEOUT_MS && player.readyState < 3) {
-    log(`RESULT: no \`ended\` event ${RESULT_TIMEOUT_MS / 1000}s after the stream was complete`, "result");
+  if (!endedAt && completeAt && stalledAt && performance.now() - Math.max(completeAt, stalledAt) > RESULT_TIMEOUT_MS) {
+    log(`RESULT: no \`ended\` event, stalled ${RESULT_TIMEOUT_MS / 1000}s with the stream complete`, "result");
     endedAt = Infinity;
   }
   const video = document.querySelector("#player video");

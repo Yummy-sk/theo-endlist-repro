@@ -23,19 +23,20 @@ When a scenario starts:
 
 1. the playlists hold 12 segments (6s each, 10-segment window),
 2. one segment is added every 6s, three times (segments 12 to 14), then no more segments are added,
-3. `#EXT-X-ENDLIST` is appended 15s after the last segment (at 33s).
+3. `#EXT-X-ENDLIST` is appended 6s after the last segment (at 24s), within the 1.5 × target duration
+   limit of [RFC 8216 §6.2.1](https://datatracker.ietf.org/doc/html/rfc8216#section-6.2.1).
 
 ## Scenarios
 
 | Scenario | What happens | Result with 11.17.0 (Chrome, macOS) |
 | --- | --- | --- |
 | A. Live edge | Every segment is buffered before ENDLIST is appended (the production case) | No `ended`. The player stays in `waiting` on the last frame |
-| B. Control | The service worker deliberately holds the last segment (14) until 48s, so it is appended after the player has seen ENDLIST | `ended` fires |
+| B. Control | The service worker deliberately holds the last segment (14) until 39s (15s after ENDLIST), so it is appended after the player has seen ENDLIST | `ended` fires |
 
-In B the player pauses at the start of segment 14 (about 30s to 48s) because of this deliberate hold. The log
+In B the player pauses at the start of segment 14 (about 30s to 39s) because of this deliberate hold. The log
 shows when the hold starts and ends.
 
-Observed in A, 10s after ENDLIST:
+Observed in A, stalled 10s with the stream complete:
 
 ```
 player.currentTime=77.95  readyState=2  paused=false  ended=false
