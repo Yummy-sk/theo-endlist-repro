@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>THEOplayer live ENDLIST repro</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; max-width: 960px; }
+  [hidden] { display: none !important; }
+  label { display: block; margin: 12px 0 4px; font-weight: 600; }
+  textarea { width: 100%; max-width: 640px; height: 96px; font: 12px ui-monospace, monospace; }
+  button { margin: 8px 8px 8px 0; padding: 6px 12px; }
+  #player { position: relative; overflow: hidden; width: 640px; max-width: 100%; height: 360px; background: #000; }
+  #status { font: 12px ui-monospace, monospace; white-space: pre; background: #f4f4f4; padding: 8px; overflow-x: auto; }
+  #log { font: 12px ui-monospace, monospace; white-space: pre; max-height: 360px; overflow: auto; border: 1px solid #ddd; padding: 8px; }
+  .result { font-weight: bold; }
+</style>
+</head>
+<body>
+<h3>EXT-X-ENDLIST appended to a live playlist after every segment is buffered</h3>
+
+<form id="setup">
+  <label for="license">THEOplayer Web license</label>
+  <textarea id="license" required spellcheck="false"></textarea>
+  <div><button type="submit">Continue</button></div>
+  <p>The license is kept only in this browser (localStorage).</p>
+</form>
+
+<section id="repro" hidden>
+  <div>
+    <button id="edge">A. Live edge: ENDLIST after all segments are buffered</button>
+    <button id="late">B. Control: last segment held until after ENDLIST</button>
+    <button id="reset-license">Change license</button>
+  </div>
+  <p>
+    A: every segment is buffered before ENDLIST is appended (the production case). Expected <code>ended</code>; it never fires.<br>
+    B: the service worker deliberately holds the last segment until 15s after ENDLIST, so it is appended after the
+    player has seen ENDLIST. The pause before the last segment is caused by this hold. <code>ended</code> fires.
+  </p>
+  <div id="player"></div>
+  <div id="status"></div>
+  <div id="log"></div>
+</section>
+
+<script src="timeline.js"></script>
+<script>
+const STORAGE_KEY = "theo-endlist-repro";
+const VERSION = new URLSearchParams(location.search).get("v") ?? "11.17.0";
+const RESULT_TIMEOUT_MS = 10000; // after ENDLIST and every segment are available
+const SCENARIOS = {
+  // ENDLIST 15s after the last segment. The viewer at the live edge has everything buffered.
+  edge: { live: 3, delay: 15 },
+  // Same timeline, but the last segment (index 14) only becomes downloadable 30s after it is listed,
+  // well after ENDLIST, so it is appended after the player has seen ENDLIST.
+  late: { live: 3, delay: 15, slowSeg: 14, slowSec: 30 },
+};
+
+const $ = (id) => document.getElementById(id);
+const logEl = $("log");
+const statusEl = $("status");
+let player, params, startedAt, endlistAt, completeAt, endedAt;
+
+const readLicense = () => {
+  try { return localStorage.getItem(STORAGE_KEY) ?? ""; } catch { return ""; }
+};
+const writeLicense = (license) => {
+  try { license ? localStorage.setItem(STORAGE_KEY, license) : localStorage.removeItem(STORAGE_KEY); } catch {}
+};
+
+const t = () => ((performance.now() - startedAt) / 1000).toFixed(2).padStart(7);
+const log = (msg, cls) => {
+  const line = document.createElement("div");
+  line.textContent = `${t()}s  ${msg}`;
+  if (cls) line.className = cls;
+  logEl.append(line);
+  logEl.scrollTop = logEl.scrollHeight;
+};
+const lastEnd = (ranges) => (ranges.length ? ranges.end(ranges.length - 1) : NaN);
+
+const serviceWorkerReady = navigator.serviceWorker.register("sw.js").then(() =>
+  navigator.serviceWorker.controller ??
+  new Promise((resolve) => navigator.serviceWorker.addEventListener("controllerchange", resolve, { once: true })),
+);
+
+const loadScript = (src) =>
+  new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = src;
+    script.onload = resolve;
+    script.onerror = () => reject(new Error(`Failed to load ${src}`));
+    document.head.append(script);
+  });
+
+async function openRepro(license) {
+  $("setup").hidden = true;
+  $("repro").hidden = false;
+  statusEl.textContent = "Loading THEOplayer…";
+  await Promise.all([serviceWorkerReady, loadScript(`https://unpkg.com/theoplayer@${VERSION}/THEOplayer.chromeless.js`)]);
+  player = new THEOplayer.ChromelessPlayer($("player"), {
+    libraryLocation: `https://unpkg.com/theoplayer@${VERSION}/`,
+    license,
+  });
+  player.muted = true;
+  player.autoplay = true;
+  ["sourcechange", "playing", "waiting", "ended", "error"].forEach((type) =>
+    player.addEventListener(type, (event) => {
+      const detail = type === "error" ? `  ${event.errorObject?.message ?? event.error ?? ""}` : "";
+      log(`event ${type}  currentTime=${player.currentTime.toFixed(2)} readyState=${player.readyState}${detail}`);
+      if (type === "ended" && !endedAt) {
+        endedAt = performance.now();
+        log("RESULT: `ended` fired", "result");
+      }
+    }),
+  );
+  setInterval(tick, 500);
+  statusEl.textContent = `THEOplayer ${THEOplayer.version}. Choose a scenario.`;
+}
+
+function start(name) {
+  logEl.textContent = "";
+  startedAt = performance.now();
+  endlistAt = completeAt = endedAt = undefined;
+  params = { start: Date.now(), ...SCENARIOS[name] };
+  const query = new URLSearchParams(params);
+  log(`scenario ${name}: ${query}`);
+  player.source = { sources: [{ src: `live/master.m3u8?${query}`, type: "application/x-mpegurl" }] };
+}
+
+function tick() {
+  if (!params) return;
+  const { count, endlist } = getTimeline(params);
+  if (endlist && !endlistAt) {
+    endlistAt = performance.now();
+    log("playlist: #EXT-X-ENDLIST appended to the media playlists");
+  }
+  const bufferedEnd = lastEnd(player.buffered);
+  const seekableEnd = lastEnd(player.seekable);
+  const streamCompleteAt = getStreamCompleteAt(params);
+  if (Date.now() >= streamCompleteAt && !completeAt) {
+    completeAt = performance.now();
+    log("stream: ENDLIST and every segment are available");
+  }
+  if (!endedAt && Date.now() - streamCompleteAt > RESULT_TIMEOUT_MS && player.readyState < 3) {
+    log(`RESULT: no \`ended\` event ${RESULT_TIMEOUT_MS / 1000}s after the stream was complete`, "result");
+    endedAt = Infinity;
+  }
+  const video = document.querySelector("#player video");
+  statusEl.textContent = [
+    `THEOplayer ${THEOplayer.version}   playlist: segments=${count} endlist=${endlist}`,
+    `player.currentTime=${player.currentTime.toFixed(2)}  readyState=${player.readyState}  paused=${player.paused}  ended=${player.ended}`,
+    `player.duration=${player.duration}  buffered.end=${bufferedEnd.toFixed(2)}  seekable.end=${seekableEnd.toFixed(2)}`,
+    `video.duration=${video ? video.duration : "-"}`,
+  ].join("\n");
+}
+
+$("license").value = readLicense();
+
+$("setup").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const license = $("license").value.trim();
+  writeLicense(license);
+  openRepro(license).catch((error) => (statusEl.textContent = error.message));
+});
+navigator.serviceWorker.addEventListener("message", ({ data }) => {
+  if (!params) return;
+  if (data.type === "segment-held") {
+    log(`service worker: holding ${data.segment} until ${((data.availableAt - params.start) / 1000).toFixed(0)}s (deliberate delay)`);
+  }
+  if (data.type === "segment-released") log(`service worker: released ${data.segment}`);
+});
+$("edge").onclick = () => start("edge");
+$("late").onclick = () => start("late");
+$("reset-license").onclick = () => {
+  writeLicense("");
+  location.reload();
+};
+</script>
+</body>
+</html>
